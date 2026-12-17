@@ -476,14 +476,15 @@ header{z-index:20}
 
  <div class="admin-panel" id="grantPointsPanel">
   <div class="admin-box">
-   <h2>شحن نقاط لمستخدم عبر يوزر تيليجرام</h2>
-   <p class="sub">اكتب يوزر المستخدم في تيليجرام (مع أو بدون @) وحدد عدد النقاط المراد إضافتها لحسابه فوراً.</p>
+   <h2>شحن أو تصفير نقاط مستخدم عبر يوزر تيليجرام</h2>
+   <p class="sub">اكتب يوزر المستخدم في تيليجرام (مع أو بدون @) لشحن نقاط له، أو اضغط «تصفير رصيد الحساب» لإرجاع نقاطه إلى 0 فوراً.</p>
    <div class="inline-form-grid" style="grid-template-columns:1fr 180px">
     <input class="mini-input" id="grantUsernameInput" type="text" placeholder="يوزر تيليجرام (مثال: @username)">
     <input class="mini-input" id="grantPointsInput" type="number" min="1" placeholder="عدد النقاط">
    </div>
    <div class="admin-actions-row">
     <button class="btn btn-primary" id="btnGrantPoints" type="button">شحن النقاط الآن</button>
+    <button class="btn-danger" id="btnResetUserPoints" type="button">🔄 تصفير رصيد الحساب</button>
    </div>
    <div class="alert-msg" id="grantPointsAlert"></div>
   </div>
@@ -735,18 +736,56 @@ function cleanProductData(p){
  return cleaned;
 }
 
-const TG_ALL_EXISTING_SENT_KEY = "elqunas_tg_all_existing_sent_v1";
+const TG_ALL_EXISTING_SENT_KEY = "elqunas_tg_all_existing_sent_v2";
+const TG_PUBLISH_LOCK_KEY = "elqunas_tg_publish_lock_v1";
+
+function isProductAlreadySentToChannel(p){
+ const sentSet = getPublishedTgProductIds();
+ const pid = Number(p && p.id || 0);
+ if(pid && sentSet.has(pid)) return true;
+ const sig = String((p && p.name) || "").trim().toLowerCase() + "|" + String((p && p.price) || "").trim().toLowerCase();
+ try{
+  const sigs = JSON.parse(localStorage.getItem("elqunas_tg_sent_sigs_v1") || "[]");
+  return Array.isArray(sigs) && sigs.includes(sig);
+ }catch(_){ return false; }
+}
+
+function markProductSentToChannel(p){
+ const pid = Number(p && p.id || 0);
+ if(pid) markPublishedTgProductId(pid);
+ const sig = String((p && p.name) || "").trim().toLowerCase() + "|" + String((p && p.price) || "").trim().toLowerCase();
+ try{
+  const sigs = new Set(JSON.parse(localStorage.getItem("elqunas_tg_sent_sigs_v1") || "[]"));
+  if(sig && sig !== "|") sigs.add(sig);
+  localStorage.setItem("elqunas_tg_sent_sigs_v1", JSON.stringify([...sigs]));
+ }catch(_){}
+}
+
 async function publishAllExistingProductsToChannel(list, forceAll=false){
  try{
   const items = Array.isArray(list) && list.length ? list : products;
   if(!Array.isArray(items) || !items.length) return;
-  if(!forceAll && localStorage.getItem(TG_ALL_EXISTING_SENT_KEY) === "1") return;
-  localStorage.setItem(TG_ALL_EXISTING_SENT_KEY, "1");
-  for(const p of items){
-   await publishProductToTelegramChannel(p, true);
-   await new Promise(r => setTimeout(r, 450));
+  if(window.__elQunasPublishingAll) return;
+  window.__elQunasPublishingAll = true;
+  if(!forceAll && localStorage.getItem(TG_ALL_EXISTING_SENT_KEY) === "1"){
+   window.__elQunasPublishingAll = false;
+   return;
   }
- }catch(_){}
+  const seenBatch = new Set();
+  for(const p of items){
+   const cleanP = cleanProductData(p);
+   const key = String(cleanP.id || "") + "|" + cleanP.name.toLowerCase();
+   if(seenBatch.has(key)) continue;
+   seenBatch.add(key);
+   if(!forceAll && isProductAlreadySentToChannel(cleanP)) continue;
+   await publishProductToTelegramChannel(cleanP, forceAll);
+   await new Promise(r => setTimeout(r, 800));
+  }
+  if(!forceAll) localStorage.setItem(TG_ALL_EXISTING_SENT_KEY, "1");
+ }catch(_){
+ }finally{
+  window.__elQunasPublishingAll = false;
+ }
 }
 
 function svgToPngBlob(svgStr, width, height){
@@ -781,7 +820,6 @@ async function fetchImageAsPngBlob(url){
   const origBlob = await resp.blob();
   if(!origBlob || origBlob.size === 0) return null;
 
-  // Convert any image (webp/svg/jpg/png) to a clean PNG via canvas so Telegram always treats it as a real photo
   const objUrl = URL.createObjectURL(origBlob);
   const converted = await new Promise((resolve) => {
    const img = new Image();
@@ -817,13 +855,11 @@ async function buildProductPhotoBlob(p){
  const cleanBadge = String((p && p.badge) || "EL QUNAS").replace(/[<>&"]/g, "").slice(0, 24);
  const cleanLabel = String((p && p.label) || "EL QUNAS STORE").replace(/[<>&"]/g, "").slice(0, 28);
 
- // If product has a direct image URL, download and convert to PNG photo file
  if(p && p.kind === "image" && p.icon && /^https?:\/\//i.test(String(p.icon).trim())){
   const imgBlob = await fetchImageAsPngBlob(String(p.icon).trim());
   if(imgBlob && imgBlob.size > 0) return imgBlob;
  }
 
- // Otherwise generate a clean visual product photo card in PNG
  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540" dir="rtl"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#1a2542"/><stop offset="55%" stop-color="#2e2b63"/><stop offset="100%" stop-color="#7c5620"/></linearGradient></defs><rect width="960" height="540" rx="32" fill="url(#g)"/><circle cx="800" cy="110" r="170" fill="#e9bd68" fill-opacity="0.14"/><circle cx="150" cy="450" r="190" fill="#9ba2ff" fill-opacity="0.14"/><rect x="390" y="54" width="180" height="40" rx="20" fill="#ffe1a0"/><text x="480" y="80" text-anchor="middle" fill="#2d1e07" font-family="Arial, sans-serif" font-size="20" font-weight="bold">${cleanBadge}</text><text x="480" y="165" text-anchor="middle" fill="#f6d58d" font-family="Arial, sans-serif" font-size="24" font-weight="bold">${cleanLabel}</text><text x="480" y="255" text-anchor="middle" fill="#ffffff" font-family="Arial, sans-serif" font-size="44" font-weight="bold">${cleanName}</text><text x="480" y="340" text-anchor="middle" fill="#ffe1a0" font-family="Arial, sans-serif" font-size="34" font-weight="bold">${cleanPrice}</text><text x="480" y="455" text-anchor="middle" fill="#d7def5" font-family="Arial, sans-serif" font-size="22">EL QUNAS STORE — متجر القناص</text></svg>`;
  return await svgToPngBlob(svg, 960, 540);
 }
@@ -831,10 +867,10 @@ async function buildProductPhotoBlob(p){
 async function publishProductToTelegramChannel(p, forceResend=false){
  p = cleanProductData(p);
  if(!p || !TG_CHANNEL_BOT_TOKEN || !TG_CHANNEL_CHAT_ID) return { ok: false, reason: "missing_config" };
- const pid = Number(p.id || 0);
- if(!forceResend && pid && getPublishedTgProductIds().has(pid)){
+ if(!forceResend && isProductAlreadySentToChannel(p)){
   return { ok: true, skipped: true };
  }
+ const pid = Number(p.id || 0);
  const caption = buildTelegramChannelCaption(p);
  const safeCaption = String(caption || "").slice(0, 1020);
  const tgPhotoEndpoint = "https://api.telegram.org/bot" + TG_CHANNEL_BOT_TOKEN + "/sendPhoto";
@@ -855,13 +891,12 @@ async function publishProductToTelegramChannel(p, forceResend=false){
    if(resPhoto.ok){
     const dPhoto = await resPhoto.json();
     if(dPhoto && dPhoto.ok){
-     if(pid) markPublishedTgProductId(pid);
+     markProductSentToChannel(p);
      return { ok: true, mode: "photo_file" };
     }
    }
   }
 
-  // Fallback only if multipart photo upload failed
   const resMsg = await fetch("https://api.telegram.org/bot" + TG_CHANNEL_BOT_TOKEN + "/sendMessage", {
    method: "POST",
    headers: { "Content-Type": "application/json" },
@@ -875,7 +910,7 @@ async function publishProductToTelegramChannel(p, forceResend=false){
   if(resMsg.ok){
    const dMsg = await resMsg.json();
    if(dMsg && dMsg.ok){
-    if(pid) markPublishedTgProductId(pid);
+    markProductSentToChannel(p);
     return { ok: true, mode: "message" };
    }
   }
@@ -927,7 +962,7 @@ async function loadProductsFromCloud(){
    });
    saveLocalProducts();
    refreshStoreGrid();
-   publishAllExistingProductsToChannel(products);
+   publishAllExistingProductsToChannel(products, false);
   }else if(remoteList && remoteList.length === 0 && products.length > 0){
    // Seed initial products into empty bin once
    await saveProductsToCloud();
@@ -2043,12 +2078,128 @@ document.getElementById("btnGrantPoints").addEventListener("click", async ()=>{
  alertBox.className = "alert-msg ok";
 });
 
+
+// ================= تصفير نقاط أي حساب من لوحة التحكم =================
+document.getElementById("btnResetUserPoints")?.addEventListener("click", async () => {
+ const rawUser = (document.getElementById("grantUsernameInput").value || "").trim();
+ const alertBox = document.getElementById("grantPointsAlert");
+ const handle = normHandle(rawUser);
+ if(!handle){
+  if(alertBox){
+   alertBox.textContent = "يرجى إدخال يوزر تيليجرام صحيح لتصفير رصيده.";
+   alertBox.className = "alert-msg err";
+  }
+  return;
+ }
+ const key = "user:" + handle;
+ userBalances[key] = 0;
+ // Also clear matching tg id key if linked
+ Object.keys(userBalances).forEach(k => {
+  if(k.startsWith("tg:") && currentTgUser.username && normHandle(currentTgUser.username) === handle){
+   userBalances[k] = 0;
+  }
+ });
+ const ok = await saveCloudState();
+ updatePointsUI();
+ if(alertBox){
+  alertBox.textContent = ok
+   ? ("تم تصفير رصيد النقاط للحساب @" + handle + " ليصبح 0 نقطة.")
+   : ("تم تصفير رصيد @" + handle + " محلياً (تعذر الاتصال الفوري بـ JSONBin).");
+  alertBox.className = "alert-msg ok";
+ }
+});
+
+// ================= نظام التحقق من أول دخول وحظر الحسابات المتعددة من نفس الجهاز =================
+const DEVICE_ACCOUNTS_KEY = "elqunas_device_accounts_v1";
+const DEVICE_BANNED_KEY = "elqunas_device_banned_v1";
+
+function getDeviceFingerprint(){
+ const tg = window.Telegram && window.Telegram.WebApp ? window.Telegram.WebApp : null;
+ const parts = [
+  navigator.userAgent || "",
+  navigator.language || "",
+  (screen && screen.width ? screen.width : "") + "x" + (screen && screen.height ? screen.height : ""),
+  (screen && screen.colorDepth) || "",
+  Intl.DateTimeFormat().resolvedOptions().timeZone || "",
+  tg ? (tg.platform || "") : ""
+ ];
+ let hash = 2166136261;
+ const str = parts.join("||");
+ for(let i = 0; i < str.length; i++){
+  hash ^= str.charCodeAt(i);
+  hash = Math.imul(hash, 16777619);
+ }
+ return "DEV-" + (hash >>> 0).toString(36).toUpperCase();
+}
+
+function getAccountUniqueId(){
+ if(currentTgUser && currentTgUser.id) return "TG_ID:" + String(currentTgUser.id);
+ if(currentTgUser && currentTgUser.username) return "TG_USER:" + normHandle(currentTgUser.username);
+ let guestId = localStorage.getItem("elqunas_persistent_guest_id");
+ if(!guestId){
+  guestId = "GUEST-" + Math.random().toString(36).slice(2, 10).toUpperCase();
+  localStorage.setItem("elqunas_persistent_guest_id", guestId);
+ }
+ return guestId;
+}
+
+function showDeviceBanScreen(accList){
+ if(document.getElementById("elQunasDeviceBanOverlay")) return;
+ const overlay = document.createElement("div");
+ overlay.id = "elQunasDeviceBanOverlay";
+ overlay.style.cssText = "position:fixed;inset:0;z-index:99999;background:rgba(9,14,27,0.97);color:#f4f6fc;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center;font-family:'Cairo',sans-serif;";
+ overlay.innerHTML = `
+  <div style="max-width:440px;background:#111a2b;border:1px solid #ef4444;border-radius:22px;padding:28px 22px;box-shadow:0 20px 50px rgba(0,0,0,0.6)">
+   <div style="font-size:42px;margin-bottom:10px">🚫</div>
+   <h2 style="margin:0 0 10px;color:#ef4444;font-size:22px">تم حظر الجهاز لتعدد الحسابات</h2>
+   <p style="margin:0 0 14px;color:#cbd5e1;font-size:13.5px;line-height:1.9">
+    تم رصد فتح البوت/الموقع من أكثر من حساب على نفس الهاتف. يُسمح بحساب واحد فقط لكل جهاز.
+   </p>
+   <div style="font-size:12px;color:#94a3b8;background:#19243a;padding:10px 12px;border-radius:12px;margin-bottom:18px;word-break:break-word">
+    الحسابات المسجلة على الجهاز: ${accList.join(" ، ")}
+   </div>
+   <a href="https://t.me/e_q_s_vip" target="_blank" rel="noopener" style="display:inline-block;padding:11px 20px;border-radius:12px;background:linear-gradient(120deg,#eac779,#bd842e);color:#211707;font-weight:900;text-decoration:none">التواصل مع الدعم</a>
+  </div>
+ `;
+ document.body.appendChild(overlay);
+}
+
+function enforceFirstVisitAndSingleDeviceAccount(){
+ try{
+  const fp = getDeviceFingerprint();
+  const accId = getAccountUniqueId();
+  let bannedMap = {};
+  let accountsMap = {};
+  try{ bannedMap = JSON.parse(localStorage.getItem(DEVICE_BANNED_KEY) || "{}"); }catch(_){}
+  try{ accountsMap = JSON.parse(localStorage.getItem(DEVICE_ACCOUNTS_KEY) || "{}"); }catch(_){}
+
+  const existingAccs = Array.isArray(accountsMap[fp]) ? accountsMap[fp] : [];
+  if(!existingAccs.includes(accId)){
+   existingAccs.push(accId);
+   accountsMap[fp] = existingAccs;
+   try{ localStorage.setItem(DEVICE_ACCOUNTS_KEY, JSON.stringify(accountsMap)); }catch(_){}
+  }
+
+  if(bannedMap[fp] || existingAccs.length > 1){
+   bannedMap[fp] = true;
+   try{ localStorage.setItem(DEVICE_BANNED_KEY, JSON.stringify(bannedMap)); }catch(_){}
+   showDeviceBanScreen(existingAccs);
+   return false;
+  }
+  return true;
+ }catch(_){
+  return true;
+ }
+}
+
 initTelegramProfile();
+enforceFirstVisitAndSingleDeviceAccount();
+
 setTimeout(initTelegramProfile, 350);
 
 setTimeout(() => {
  if (typeof publishAllExistingProductsToChannel === "function" && Array.isArray(products) && products.length) {
-  publishAllExistingProductsToChannel(products);
+  publishAllExistingProductsToChannel(products, false);
  }
 }, 1500);
 
